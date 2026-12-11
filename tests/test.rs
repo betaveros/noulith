@@ -311,6 +311,69 @@ fn streams() {
         i(152)
     );
     assert_eq!(simple_eval("len! subsequences(1 to 10) drop 100"), i(924));
+    assert_eq!(
+        simple_eval("multicombinations([1, 2, 3], 2) map (join '') join ','"),
+        Obj::from("11,12,13,22,23,33")
+    );
+    assert_eq!(
+        simple_eval("len! multicombinations(1 to 10, 5) drop 100"),
+        i(1902)
+    );
+    assert_eq!(
+        simple_eval("partial_permutations([1, 2, 3], 2) map (join '') join ','"),
+        Obj::from("12,13,21,23,31,32")
+    );
+    assert_eq!(
+        simple_eval("list(partial_permutations(1 to 4, 4)) == list(permutations(1 to 4))"),
+        i(1)
+    );
+    assert_eq!(
+        simple_eval("len! partial_permutations(1 to 10, 5) drop 12345"),
+        i(17895)
+    );
+    // closed-form lengths agree with counting, at every point in the stream
+    for s in [
+        "partial_permutations(1 to 5, 3)",
+        "partial_permutations(1 to 4, 4)",
+        "partial_permutations(1 to 6, 1)",
+        "combinations(1 to 7, 3)",
+        "combinations(1 to 7, 7)",
+        "multicombinations(1 to 5, 3)",
+        "multicombinations(1 to 2, 6)",
+        "multicombinations([1], 4)",
+    ] {
+        assert_eq!(
+            simple_eval(&format!(
+                "s := {}; n := len(list(s)); (0 to n) all (\\i -> len(s drop i) == n - i)",
+                s
+            )),
+            i(1)
+        );
+    }
+    // degenerate sizes
+    for (s, n) in [
+        ("permutations([])", 1),
+        ("partial_permutations([], 0)", 1),
+        ("partial_permutations([1, 2], 0)", 1),
+        ("partial_permutations([1, 2], 3)", 0),
+        ("combinations([], 0)", 1),
+        ("combinations([1, 2], 0)", 1),
+        ("combinations([1, 2], 3)", 0),
+        ("subsequences([])", 1),
+        ("multicombinations([], 0)", 1),
+        ("multicombinations([1, 2], 0)", 1),
+        ("multicombinations([], 2)", 0),
+        ("[] ^^ 0", 1),
+        ("[1, 2] ^^ 0", 1),
+    ] {
+        assert_eq!(simple_eval(&format!("len({})", s)), i(n), "len {}", s);
+        assert_eq!(
+            simple_eval(&format!("len(list({}))", s)),
+            i(n),
+            "list {}",
+            s
+        );
+    }
 }
 
 #[test]

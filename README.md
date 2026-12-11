@@ -344,7 +344,7 @@ Most operators for working with lists/dictionaries/other sequences are two chara
 - `upper`, `lower`; `is_upper`, ...
 - strings: `split`, `join`, `strip`, `starts_with`, `ends_with`. Split always takes two arguments, a string and a separator, common splits and joins are like in Haskell, `words`/`unwords`/`lines`/`unlines`.
 
-Some functions to make streams: `repeat` `cycle` `permutations` `combinations` `subsequences`
+Some functions to make streams: `repeat` `cycle` `permutations` `partial_permutations` `combinations` `multicombinations` `subsequences`
 
 `start iterate func` swallows, plus you can cause weird borrow errors if the function is weird. Don't do this:
 

@@ -3896,6 +3896,26 @@ pub fn initialize(env: &mut RootVars) {
         },
     });
     env.insert_builtin(TwoArgBuiltin {
+        name: "partial_permutations".to_string(),
+        body: |a, b| {
+            let v = to_rc_vec_obj(a)?;
+            match b {
+                Obj::Num(n) => {
+                    let u = n
+                        .to_usize()
+                        .ok_or(NErr::value_error("bad partial permutation".to_string()))?;
+                    let iv = if u > v.len() {
+                        None
+                    } else {
+                        Some(Rc::new((0..u).collect()))
+                    };
+                    Ok(Obj::Seq(Seq::Stream(Rc::new(PartialPermutations(v, iv)))))
+                }
+                b => Err(NErr::argument_error_second(&b)),
+            }
+        },
+    });
+    env.insert_builtin(TwoArgBuiltin {
         name: "combinations".to_string(),
         body: |a, b| {
             let v = to_rc_vec_obj(a)?;
@@ -3904,8 +3924,12 @@ pub fn initialize(env: &mut RootVars) {
                     let u = n
                         .to_usize()
                         .ok_or(NErr::value_error("bad combo".to_string()))?;
-                    let iv = Rc::new((0..u).collect());
-                    Ok(Obj::Seq(Seq::Stream(Rc::new(Combinations(v, Some(iv))))))
+                    let iv = if u > v.len() {
+                        None
+                    } else {
+                        Some(Rc::new((0..u).collect()))
+                    };
+                    Ok(Obj::Seq(Seq::Stream(Rc::new(Combinations(v, iv)))))
                 }
                 b => Err(NErr::argument_error_second(&b)),
             }
@@ -3917,6 +3941,26 @@ pub fn initialize(env: &mut RootVars) {
             let v = to_rc_vec_obj(a)?;
             let iv = Rc::new(vec![false; v.len()]);
             Ok(Obj::Seq(Seq::Stream(Rc::new(Subsequences(v, Some(iv))))))
+        },
+    });
+    env.insert_builtin(TwoArgBuiltin {
+        name: "multicombinations".to_string(),
+        body: |a, b| {
+            let v = to_rc_vec_obj(a)?;
+            match b {
+                Obj::Num(n) => {
+                    let u = n
+                        .to_usize()
+                        .ok_or(NErr::value_error("bad combo".to_string()))?;
+                    let iv = if v.is_empty() && u > 0 {
+                        None
+                    } else {
+                        Some(Rc::new(vec![0; u]))
+                    };
+                    Ok(Obj::Seq(Seq::Stream(Rc::new(Multicombinations(v, iv)))))
+                }
+                b => Err(NErr::argument_error_second(&b)),
+            }
         },
     });
     env.insert_builtin(EnvTwoArgBuiltin {
@@ -4843,20 +4887,17 @@ pub fn initialize(env: &mut RootVars) {
         name: "^^".to_string(),
         body: |a, b| {
             let v = to_rc_vec_obj(a)?;
-            let empty = v.is_empty();
             match b {
                 Obj::Num(n) => {
                     let u = n
                         .to_usize()
                         .ok_or(NErr::value_error("bad lazy pow".to_string()))?;
-                    Ok(Obj::Seq(Seq::Stream(Rc::new(CartesianPower(
-                        v,
-                        if empty {
-                            None
-                        } else {
-                            Some(Rc::new(vec![0; u]))
-                        },
-                    )))))
+                    let iv = if v.is_empty() && u > 0 {
+                        None
+                    } else {
+                        Some(Rc::new(vec![0; u]))
+                    };
+                    Ok(Obj::Seq(Seq::Stream(Rc::new(CartesianPower(v, iv)))))
                 }
                 b => Err(NErr::argument_error_second(&b)),
             }

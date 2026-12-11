@@ -141,7 +141,9 @@ These functions don't vectorize. Sequences are compared lexicographically.
 | `cycle` | 1 | Infinite lazy sequence that just cycles through elements of given sequence in order.
 | `iota` | 1 | Infinite lazy sequence counting from given integer up by 1 forever.
 | `permutations` | 1 | Permutations of given sequence.
+| `partial_permutations` | 2 | All length-n arrangements of distinct elements of given sequence.
 | `combinations` | 2 | All length-n subsequences of given sequence.
+| `multicombinations` | 2 | All length-n combinations of given sequence, allowing repeated elements.
 | `subsequences` | 1 | All subsequences of given sequence.
 | `iterate` | 2 | Infinite lazy sequence that starts with first argument as its first element. Each subsequent element is obtained by calling the second argument on the previous element. Use with caution — no guarantees if the second argument is impure.
 | `lazy_map` | 2 | Lazy map where each element is obtained by calling the second argument on an element of the first. Gracefully terminates if the second argument `break`s. No guarantees if the second argument is impure.

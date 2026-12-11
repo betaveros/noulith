@@ -192,7 +192,7 @@ impl Iterator for Permutations {
         // 1 6 4 2 -> 2 1 4 6
         // last increase, and the largest index of something larger than it
         let mut up = None;
-        for i in 0..(v.len() - 1) {
+        for i in 0..v.len().saturating_sub(1) {
             if v[i] < v[i + 1] {
                 up = Some((i, i + 1));
             } else {
@@ -275,14 +275,106 @@ impl Stream for Permutations {
 
 // Order: lexicographic indexes
 #[derive(Debug, Clone)]
+pub struct PartialPermutations(pub Rc<Vec<Obj>>, pub Option<Rc<Vec<usize>>>);
+impl Iterator for PartialPermutations {
+    type Item = NRes<Obj>;
+    fn next(&mut self) -> Option<NRes<Obj>> {
+        let v = Rc::make_mut(self.1.as_mut()?);
+        let ret = Obj::list(v.iter().map(|i| self.0[*i].clone()).collect());
+
+        let n = self.0.len();
+        let mut used = vec![false; n];
+        for i in v.iter() {
+            used[*i] = true;
+        }
+        for i in (0..v.len()).rev() {
+            used[v[i]] = false;
+            if let Some(ni) = (v[i] + 1..n).find(|j| !used[*j]) {
+                // found the next
+                v[i] = ni;
+                used[ni] = true;
+                let mut unused = (0..n).filter(|j| !used[*j]);
+                for j in i + 1..v.len() {
+                    v[j] = unused.next().expect("partial permutations: ran out");
+                }
+                return Some(Ok(ret));
+            }
+        }
+        self.1 = None;
+        Some(Ok(ret))
+    }
+}
+impl Display for PartialPermutations {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        match &self.1 {
+            Some(x) => {
+                write!(
+                    formatter,
+                    "partial_permutations({} @ {})",
+                    CommaSeparated(&**self.0),
+                    CommaSeparated(&**x)
+                )
+            }
+            None => write!(formatter, "partial_permutations(done)"),
+        }
+    }
+}
+impl Stream for PartialPermutations {
+    fn peek(&self) -> Option<NRes<Obj>> {
+        Some(Ok(Obj::list(
+            self.1
+                .as_ref()?
+                .iter()
+                .map(|i| self.0[*i].clone())
+                .collect(),
+        )))
+    }
+    fn clone_box(&self) -> Box<dyn Stream> {
+        Box::new(self.clone())
+    }
+    fn len(&self) -> Option<usize> {
+        match &self.1 {
+            None => Some(0),
+            Some(v) => {
+                let n = self.0.len();
+                let mut cur = 1usize;
+                Some(
+                    (0..v.len())
+                        .rev()
+                        .map(|i| {
+                            // Each way we could replace v[i] with a larger number that isn't
+                            // used earlier gives us cur, the number of ways to arrange the
+                            // n - 1 - i other numbers in the places after i.
+                            let s = cur * (n - 1 - v[i] - (0..i).filter(|j| v[*j] > v[i]).count());
+                            cur *= n - i;
+                            s
+                        })
+                        .sum::<usize>()
+                        + 1usize,
+                )
+            }
+        }
+    }
+}
+
+fn binomial(n: usize, k: usize) -> usize {
+    if k > n {
+        return 0;
+    }
+    let mut ret = 1usize;
+    for j in 0..k.min(n - k) {
+        ret = ret * (n - j) / (j + 1);
+    }
+    ret
+}
+
+// Order: lexicographic indexes
+#[derive(Debug, Clone)]
 pub struct Combinations(pub Rc<Vec<Obj>>, pub Option<Rc<Vec<usize>>>);
 impl Iterator for Combinations {
     type Item = NRes<Obj>;
     fn next(&mut self) -> Option<NRes<Obj>> {
         let v = Rc::make_mut(self.1.as_mut()?);
-        if v.len() > self.0.len() {
-            return None;
-        }
         let ret = Obj::list(v.iter().map(|i| self.0[*i].clone()).collect());
 
         let mut last = self.0.len();
@@ -329,19 +421,25 @@ impl Stream for Combinations {
     fn clone_box(&self) -> Box<dyn Stream> {
         Box::new(self.clone())
     }
-    // FIXME this math is hard
-    /*
     fn len(&self) -> Option<usize> {
         match &self.1 {
             None => Some(0),
             Some(v) => {
-                Some((0..v.len()).rev().map(|i| {
-                    // ...
-                }).sum::<usize>() + 1usize)
+                let n = self.0.len();
+                let k = v.len();
+                Some(
+                    (0..k)
+                        .map(|i| {
+                            // If we (strictly) increase this from v[i] while keeping everything
+                            // before it, we are picking k - i of the numbers in [v[i]+1, n).
+                            binomial(n - 1 - v[i], k - i)
+                        })
+                        .sum::<usize>()
+                        + 1usize,
+                )
             }
         }
     }
-    */
 }
 
 // Order: big-endian binary
@@ -417,6 +515,79 @@ impl Stream for Subsequences {
                             };
                             cur *= 2;
                             s
+                        })
+                        .sum::<usize>()
+                        + 1usize,
+                )
+            }
+        }
+    }
+}
+
+// Order: lexicographic indexes
+#[derive(Debug, Clone)]
+pub struct Multicombinations(pub Rc<Vec<Obj>>, pub Option<Rc<Vec<usize>>>);
+impl Iterator for Multicombinations {
+    type Item = NRes<Obj>;
+    fn next(&mut self) -> Option<NRes<Obj>> {
+        let v = Rc::make_mut(self.1.as_mut()?);
+        let ret = Obj::list(v.iter().map(|i| self.0[*i].clone()).collect());
+
+        for i in (0..v.len()).rev() {
+            let ni = v[i] + 1;
+            if ni < self.0.len() {
+                // found the next
+                for j in i..v.len() {
+                    v[j] = ni;
+                }
+                return Some(Ok(ret));
+            }
+        }
+        self.1 = None;
+        Some(Ok(ret))
+    }
+}
+impl Display for Multicombinations {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        match &self.1 {
+            Some(x) => {
+                write!(
+                    formatter,
+                    "multicombinations({} @ {})",
+                    CommaSeparated(&**self.0),
+                    CommaSeparated(&**x)
+                )
+            }
+            None => write!(formatter, "multicombinations(done)"),
+        }
+    }
+}
+impl Stream for Multicombinations {
+    fn peek(&self) -> Option<NRes<Obj>> {
+        Some(Ok(Obj::list(
+            self.1
+                .as_ref()?
+                .iter()
+                .map(|i| self.0[*i].clone())
+                .collect(),
+        )))
+    }
+    fn clone_box(&self) -> Box<dyn Stream> {
+        Box::new(self.clone())
+    }
+    fn len(&self) -> Option<usize> {
+        match &self.1 {
+            None => Some(0),
+            Some(v) => {
+                let n = self.0.len();
+                let k = v.len();
+                Some(
+                    (0..k)
+                        .map(|i| {
+                            // If we (strictly) increase this from v[i] while keeping everything
+                            // before it, we are picking a multicombination of k - i of the numbers
+                            // in [v[i]+1, n).
+                            binomial(n - 1 - v[i] + k - i - 1, k - i)
                         })
                         .sum::<usize>()
                         + 1usize,
