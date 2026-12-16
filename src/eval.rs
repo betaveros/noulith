@@ -611,66 +611,80 @@ pub fn evaluate(env: &Rc<RefCell<Env>>, expr: &LocExpr) -> NRes<Obj> {
             expr.start,
             expr.end,
         )),
-        Expr::Index(x, i) => match (&**x, i) {
-            (
+        Expr::Index(x, i) => {
+            let x_or_underscore = match &**x {
                 LocExpr {
                     expr: Expr::Underscore,
                     ..
-                },
-                IndexOrSlice::Index(i),
-            ) => match &**i {
-                LocExpr {
-                    expr: Expr::Underscore,
-                    ..
-                } => Ok(Obj::Func(
-                    Func::IndexSection(None, None),
-                    Precedence::zero(),
-                )),
-                i => Ok(Obj::Func(
-                    Func::IndexSection(None, Some(Box::new(evaluate(env, i)?))),
-                    Precedence::zero(),
-                )),
-            },
-            (
-                LocExpr {
-                    expr: Expr::Underscore,
-                    ..
-                },
-                IndexOrSlice::Slice(i, j),
-            ) => {
-                let ii = match i.as_deref() {
-                    None => None, // actually nothing
-                    Some(LocExpr {
+                } => None,
+                x => Some(evaluate(env, x)?),
+            };
+
+            // mildly contrived intermediate state to merge Index and Symbol routes
+            let partial_index_or_slice: Result<
+                Option<Obj>,
+                (Option<Option<Obj>>, Option<Option<Obj>>),
+            > = match i {
+                IndexOrSlice::Index(i) => Ok(match &**i {
+                    LocExpr {
                         expr: Expr::Underscore,
                         ..
-                    }) => Some(Box::new(None)), // section slot
-                    Some(e) => Some(Box::new(Some(evaluate(env, e)?))),
-                };
-                let jj = match j.as_deref() {
-                    None => None, // actually nothing
-                    Some(LocExpr {
-                        expr: Expr::Underscore,
-                        ..
-                    }) => Some(Box::new(None)), // section slot
-                    Some(e) => Some(Box::new(Some(evaluate(env, e)?))),
-                };
-                Ok(Obj::Func(
-                    Func::SliceSection(None, ii, jj),
+                    } => None,
+                    _ => Some(evaluate(env, i)?),
+                }),
+                IndexOrSlice::Symbol(s) => Ok(Some(Obj::Func(
+                    Func::SymbolAccess(Rc::clone(s)),
                     Precedence::zero(),
-                ))
+                ))),
+                IndexOrSlice::Slice(i, j) => Err((
+                    match i.as_deref() {
+                        None => Some(None), // actually nothing
+                        Some(LocExpr {
+                            expr: Expr::Underscore,
+                            ..
+                        }) => None, // section slot
+                        Some(e) => Some(Some(evaluate(env, e)?)),
+                    },
+                    match j.as_deref() {
+                        None => Some(None), // actually nothing
+                        Some(LocExpr {
+                            expr: Expr::Underscore,
+                            ..
+                        }) => None, // section slot
+                        Some(e) => Some(Some(evaluate(env, e)?)),
+                    },
+                )),
+            };
+            match partial_index_or_slice {
+                Ok(i_or_underscore) => {
+                    match (x_or_underscore, i_or_underscore) {
+                        // note: this bypasses index_or_slice, if that changes we may need to
+                        // change this
+                        (Some(x), Some(i)) => add_trace(
+                            index(x, i.clone()),
+                            || format!("index"),
+                            expr.start,
+                            expr.end,
+                        ),
+                        (x, i) => Ok(Obj::Func(
+                            Func::IndexSection(x.map(Box::new), i.map(Box::new)),
+                            Precedence::zero(),
+                        )),
+                    }
+                }
+                Err((ii, jj)) => {
+                    match (x_or_underscore, ii, jj) {
+                        // note: this bypasses index_or_slice, if that changes we may need to
+                        // change this
+                        (Some(x), Some(i), Some(j)) => slice(x, i.clone(), j.clone()),
+                        (x, ii, jj) => Ok(Obj::Func(
+                            Func::SliceSection(x.map(Box::new), ii.map(Box::new), jj.map(Box::new)),
+                            Precedence::zero(),
+                        )),
+                    }
+                }
             }
-            // TODO: foo[_] (maybe lower priority though, this is a rarer partial app)
-            (x, i) => {
-                let xr = evaluate(env, x)?;
-                let ir = eval_index_or_slice(env, i)?;
-                add_trace(
-                    index_or_slice(xr, &ir),
-                    || format!("index/slice"),
-                    expr.start,
-                    expr.end,
-                )
-            }
-        },
+        }
         Expr::Update(x, updates) => match &**x {
             LocExpr {
                 expr: Expr::Underscore,
@@ -3123,20 +3137,20 @@ impl Func {
                     ))?,
                 };
                 let lo = match lo {
-                    None => None,
+                    None => Some(it.next().ok_or(NErr::argument_error(
+                        "index section: too few arguments".to_string(),
+                    ))?),
                     Some(inner) => match &**inner {
-                        None => Some(it.next().ok_or(NErr::argument_error(
-                            "index section: too few arguments".to_string(),
-                        ))?),
+                        None => None,
                         Some(e) => Some((*e).clone()),
                     },
                 };
                 let hi = match hi {
-                    None => None,
+                    None => Some(it.next().ok_or(NErr::argument_error(
+                        "index section: too few arguments".to_string(),
+                    ))?),
                     Some(inner) => match &**inner {
-                        None => Some(it.next().ok_or(NErr::argument_error(
-                            "index section: too few arguments".to_string(),
-                        ))?),
+                        None => None,
                         Some(e) => Some((*e).clone()),
                     },
                 };

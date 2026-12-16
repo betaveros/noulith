@@ -4732,7 +4732,7 @@ pub enum Func {
     // each Err is a slot for an argument, true if splat
     ListSection(Vec<Result<Obj, bool>>),
     IndexSection(Option<Box<Obj>>, Option<Box<Obj>>),
-    // outer None is nothing; Some(None) is a slot
+    // outer None is a slot; Some(None) is nothing
     // unusual boxing because bytes
     SliceSection(
         Option<Box<Obj>>,
