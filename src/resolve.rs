@@ -538,8 +538,12 @@ impl Resolver {
         match ios {
             IndexOrSlice::Index(i) => self.expr_underscore_ok(i),
             IndexOrSlice::Slice(a, b) => {
-                self.opt(a);
-                self.opt(b);
+                if let Some(a) = a {
+                    self.expr_underscore_ok(a);
+                }
+                if let Some(b) = b {
+                    self.expr_underscore_ok(b);
+                }
             }
             IndexOrSlice::Symbol(_) => {}
         }

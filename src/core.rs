@@ -2722,8 +2722,12 @@ fn freeze_ios(env: &mut FreezeEnv, ios: &IndexOrSlice) -> NRes<IndexOrSlice> {
     match ios {
         IndexOrSlice::Index(i) => Ok(IndexOrSlice::Index(box_freeze_underscore_ok(env, i)?)),
         IndexOrSlice::Slice(i, j) => Ok(IndexOrSlice::Slice(
-            opt_box_freeze(env, i)?,
-            opt_box_freeze(env, j)?,
+            i.as_ref()
+                .map(|i| box_freeze_underscore_ok(env, i))
+                .transpose()?,
+            j.as_ref()
+                .map(|j| box_freeze_underscore_ok(env, j))
+                .transpose()?,
         )),
         IndexOrSlice::Symbol(s) => Ok(IndexOrSlice::Symbol(Rc::clone(s))),
     }
