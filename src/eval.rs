@@ -660,12 +660,9 @@ pub fn evaluate(env: &Rc<RefCell<Env>>, expr: &LocExpr) -> NRes<Obj> {
                     match (x_or_underscore, i_or_underscore) {
                         // note: this bypasses index_or_slice, if that changes we may need to
                         // change this
-                        (Some(x), Some(i)) => add_trace(
-                            index(x, i.clone()),
-                            || format!("index"),
-                            expr.start,
-                            expr.end,
-                        ),
+                        (Some(x), Some(i)) => {
+                            add_trace(index(x, i), || format!("index"), expr.start, expr.end)
+                        }
                         (x, i) => Ok(Obj::Func(
                             Func::IndexSection(x.map(Box::new), i.map(Box::new)),
                             Precedence::zero(),
@@ -676,7 +673,9 @@ pub fn evaluate(env: &Rc<RefCell<Env>>, expr: &LocExpr) -> NRes<Obj> {
                     match (x_or_underscore, ii, jj) {
                         // note: this bypasses index_or_slice, if that changes we may need to
                         // change this
-                        (Some(x), Some(i), Some(j)) => slice(x, i.clone(), j.clone()),
+                        (Some(x), Some(i), Some(j)) => {
+                            add_trace(slice(x, i, j), || format!("slice"), expr.start, expr.end)
+                        }
                         (x, ii, jj) => Ok(Obj::Func(
                             Func::SliceSection(x.map(Box::new), ii.map(Box::new), jj.map(Box::new)),
                             Precedence::zero(),
@@ -3133,12 +3132,12 @@ impl Func {
                 let x = match x {
                     Some(e) => (**e).clone(),
                     None => it.next().ok_or(NErr::argument_error(
-                        "index section: too few arguments".to_string(),
+                        "slice section: too few arguments".to_string(),
                     ))?,
                 };
                 let lo = match lo {
                     None => Some(it.next().ok_or(NErr::argument_error(
-                        "index section: too few arguments".to_string(),
+                        "slice section: too few arguments".to_string(),
                     ))?),
                     Some(inner) => match &**inner {
                         None => None,
@@ -3147,7 +3146,7 @@ impl Func {
                 };
                 let hi = match hi {
                     None => Some(it.next().ok_or(NErr::argument_error(
-                        "index section: too few arguments".to_string(),
+                        "slice section: too few arguments".to_string(),
                     ))?),
                     Some(inner) => match &**inner {
                         None => None,

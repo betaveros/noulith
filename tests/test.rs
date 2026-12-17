@@ -550,6 +550,30 @@ fn sections_etc() {
     assert_eq!(simple_eval("(_[1])([2, 5, 3])"), i(5));
     assert_eq!(simple_eval("(_[1:3])([2, 5, 3, 9, 9, 9]).sum"), i(8));
     assert_eq!(
+        simple_eval("[0, 2] map [7, 8, 9][_] join ''"),
+        Obj::from("79")
+    );
+    assert_eq!(simple_eval("_[_]([7, 8, 9], 1)"), i(8));
+    for s in [
+        "x[_:](1)",
+        "x[:_](3)[1:] ++ x[_:](3)",
+        "x[_:_](1, 5)",
+        "x[1:_](5)",
+        "x[_:5](1)",
+        "_[_:](x, 1)",
+        "_[:_](x, 5)[1:]",
+        "_[_:_](x, 1, 5)",
+        "_[1:](x)",
+        "_[:5](x)[1:]",
+    ] {
+        assert_eq!(
+            simple_eval(&format!("x := [2, 5, 3, 9, 9]; {} join ''", s)),
+            Obj::from("5399"),
+            "{}",
+            s
+        );
+    }
+    assert_eq!(
         simple_eval("[4, 5] map [_, 3] map (apply ^) then sum"),
         i(189)
     );
