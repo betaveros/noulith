@@ -564,6 +564,408 @@ fn destructure_top_level_ands(lvalue: EvaluatedLvalue) -> Vec<EvaluatedLvalue> {
     }
 }
 
+// We extract a few arms of evaluate that need the most stack to avoid paying the stack memory at
+// every level of recursion
+#[inline(never)]
+fn evaluate_index(
+    env: &Rc<RefCell<Env>>,
+    expr: &LocExpr,
+    x: &Box<LocExpr>,
+    i: &IndexOrSlice,
+) -> NRes<Obj> {
+    let x_or_underscore = match &**x {
+        LocExpr {
+            expr: Expr::Underscore,
+            ..
+        } => None,
+        x => Some(evaluate(env, x)?),
+    };
+
+    // mildly contrived intermediate state to merge Index and Symbol routes
+    let partial_index_or_slice: Result<Option<Obj>, (Option<Option<Obj>>, Option<Option<Obj>>)> =
+        match i {
+            IndexOrSlice::Index(i) => Ok(match &**i {
+                LocExpr {
+                    expr: Expr::Underscore,
+                    ..
+                } => None,
+                _ => Some(evaluate(env, i)?),
+            }),
+            IndexOrSlice::Symbol(s) => Ok(Some(Obj::Func(
+                Func::SymbolAccess(Rc::clone(s)),
+                Precedence::zero(),
+            ))),
+            IndexOrSlice::Slice(i, j) => Err((
+                match i.as_deref() {
+                    None => Some(None), // actually nothing
+                    Some(LocExpr {
+                        expr: Expr::Underscore,
+                        ..
+                    }) => None, // section slot
+                    Some(e) => Some(Some(evaluate(env, e)?)),
+                },
+                match j.as_deref() {
+                    None => Some(None), // actually nothing
+                    Some(LocExpr {
+                        expr: Expr::Underscore,
+                        ..
+                    }) => None, // section slot
+                    Some(e) => Some(Some(evaluate(env, e)?)),
+                },
+            )),
+        };
+    match partial_index_or_slice {
+        Ok(i_or_underscore) => {
+            match (x_or_underscore, i_or_underscore) {
+                // note: this bypasses index_or_slice, if that changes we may need to
+                // change this
+                (Some(x), Some(i)) => {
+                    add_trace(index(x, i), || format!("index"), expr.start, expr.end)
+                }
+                (x, i) => Ok(Obj::Func(
+                    Func::IndexSection(x.map(Box::new), i.map(Box::new)),
+                    Precedence::zero(),
+                )),
+            }
+        }
+        Err((ii, jj)) => {
+            match (x_or_underscore, ii, jj) {
+                // note: this bypasses index_or_slice, if that changes we may need to
+                // change this
+                (Some(x), Some(i), Some(j)) => {
+                    add_trace(slice(x, i, j), || format!("slice"), expr.start, expr.end)
+                }
+                (x, ii, jj) => Ok(Obj::Func(
+                    Func::SliceSection(x.map(Box::new), ii.map(Box::new), jj.map(Box::new)),
+                    Precedence::zero(),
+                )),
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn evaluate_op_assign(
+    env: &Rc<RefCell<Env>>,
+    expr: &LocExpr,
+    every: &bool,
+    pat: &Box<Lvalue>,
+    op: &Box<LocExpr>,
+    rhs: &Box<LocExpr>,
+) -> NRes<Obj> {
+    if *every {
+        let p = eval_lvalue(env, pat)?;
+        match evaluate(env, op)? {
+            Obj::Func(ff, _) => {
+                let res = match &**rhs {
+                    LocExpr {
+                        expr: Expr::CommaSeq(xs),
+                        ..
+                    } => Ok(Obj::list(eval_seq(env, xs)?)),
+                    _ => evaluate(env, rhs),
+                }?;
+                add_trace(
+                    modify_every(env, &p, &mut |x| ff.run2(env, x, res.clone())),
+                    || format!("op({})-assign", ff),
+                    expr.start,
+                    expr.end,
+                )?;
+                Ok(Obj::Null)
+            }
+            opv => Err(NErr::type_error(format!(
+                "Operator assignment: operator is not function {:?}",
+                opv
+            ))),
+        }
+    } else {
+        let p = eval_lvalue(env, pat)?;
+        // duplicate some code because i guess the party trick is cool but lvalue ands are
+        // stupidly rare and paying the iteration tax elsewhere is awful
+        //
+        // the party trick is this:
+        // a := 1; b := 2; (a and b) += 3;
+        // and then a = 4 and b = 5
+        if let EvaluatedLvalue::And(_, _) = p {
+            let lhs_items = destructure_top_level_ands(p)
+                .into_iter()
+                .map(|p| Ok((eval_lvalue_as_obj(env, &p)?, p)))
+                .collect::<NRes<Vec<(Obj, EvaluatedLvalue)>>>()?;
+
+            match evaluate(env, op)? {
+                Obj::Func(ff, _) => {
+                    let mut rhs_value = match &**rhs {
+                        LocExpr {
+                            expr: Expr::CommaSeq(xs),
+                            ..
+                        } => Ok(Obj::list(eval_seq(env, xs)?)),
+                        _ => evaluate(env, rhs),
+                    }?;
+                    let ps_len = lhs_items.len();
+                    for (i, (lhs_value, lvalue)) in lhs_items.into_iter().enumerate() {
+                        // Drop the Rc from the lvalue so that functions can try to consume it. We
+                        // used to only do this when the function was pure, but that required a
+                        // stupid amount of code to bookkeep and prevents users from writing
+                        // consuming modifiers. Instead it's now enshrined into the semantics.
+                        add_trace(
+                            drop_lhs(&env, &lvalue),
+                            || format!("null-assign"),
+                            expr.start,
+                            expr.end,
+                        )?;
+                        let rhs_value_clone = if i + 1 == ps_len {
+                            std::mem::take(&mut rhs_value)
+                        } else {
+                            rhs_value.clone()
+                        };
+                        let combined = ff.run2(env, lhs_value, rhs_value_clone)?;
+                        add_trace(
+                            assign(&env, &lvalue, None, combined),
+                            || format!("op({})-assign", ff),
+                            expr.start,
+                            expr.end,
+                        )?;
+                    }
+                    Ok(Obj::Null)
+                }
+                opv => Err(NErr::type_error(format!(
+                    "Operator assignment: operator is not function {:?}",
+                    opv
+                ))),
+            }
+        } else {
+            // hot path with no party trick
+            // note: it would be good for performance to fold the drop_lhs into
+            // eval_lvalue_as_obj but we surely can't break an op-assign as simple as
+            // x += x
+            let lhs_value = eval_lvalue_as_obj(env, &p)?;
+            match evaluate(env, op)? {
+                Obj::Func(ff, _) => {
+                    let rhs_value = match &**rhs {
+                        LocExpr {
+                            expr: Expr::CommaSeq(xs),
+                            ..
+                        } => Ok(Obj::list(eval_seq(env, xs)?)),
+                        _ => evaluate(env, rhs),
+                    }?;
+                    // Drop the Rc from the lvalue so that functions can try to consume it. We
+                    // used to only do this when the function was pure, but that required a
+                    // stupid amount of code to bookkeep and prevents users from writing
+                    // consuming modifiers. Instead it's now enshrined into the semantics.
+                    add_trace(
+                        drop_lhs(&env, &p),
+                        || format!("null-assign"),
+                        expr.start,
+                        expr.end,
+                    )?;
+                    let combined = ff.run2(env, lhs_value, rhs_value)?;
+                    add_trace(
+                        assign(&env, &p, None, combined),
+                        || format!("op({})-assign", ff),
+                        expr.start,
+                        expr.end,
+                    )?;
+                    Ok(Obj::Null)
+                }
+                opv => Err(NErr::type_error(format!(
+                    "Operator assignment: operator is not function {:?}",
+                    opv
+                ))),
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn evaluate_dict(
+    env: &Rc<RefCell<Env>>,
+    def: &Option<Box<LocExpr>>,
+    xs: &Vec<(Box<LocExpr>, Option<Box<LocExpr>>)>,
+) -> NRes<Obj> {
+    let dv = match def {
+        Some(de) => Some(evaluate(env, de)?),
+        None => None,
+    };
+    let mut acc = HashMap::new();
+    for (ke, ve) in xs {
+        match (&((**ke).expr), ve) {
+            (Expr::Splat(inner), None) => {
+                let mut res = evaluate(env, inner)?;
+                for kv in mut_obj_into_iter_pairs(&mut res, "dictionary splat")? {
+                    let (k, v) = kv?;
+                    acc.insert(k, v);
+                }
+            }
+            (Expr::Splat(_), Some(_)) => Err(NErr::type_error_loc(
+                format!(
+                    "Dictionary: Can only splat other dictionary without value; instead got {:?} {:?}",
+                    ke, ve
+                ),
+                format!("dict lit"),
+                ke.start,
+                ke.end,
+            ))?,
+            _ => {
+                let k = evaluate(env, ke)?;
+                let kk = to_key(k)?;
+                let v = match ve {
+                    Some(vve) => evaluate(env, vve)?,
+                    None => Obj::Null,
+                };
+                acc.insert(kk, v);
+            }
+        }
+    }
+    Ok(Obj::dict(acc, dv))
+}
+
+#[inline(never)]
+fn evaluate_for_loop(
+    env: &Rc<RefCell<Env>>,
+    expr: &LocExpr,
+    iteratees: &Vec<ForIteration>,
+    body: &Box<ForBody>,
+) -> NRes<Obj> {
+    add_trace(
+        match &**body {
+            // something HRTB something forces us to write the closures inline
+            ForBody::Execute(body) => {
+                match evaluate_for(env, iteratees.as_slice(), &mut |e| {
+                    evaluate(e, body)?;
+                    Ok(())
+                }) {
+                    Ok(()) => Ok(Obj::Null),
+                    Err(NErr::Break(0, e)) => Ok(e.unwrap_or(Obj::Null)),
+                    Err(NErr::Break(n, e)) => Err(NErr::Break(n - 1, e)),
+                    Err(NErr::Continue(n)) if n != 0 => Err(NErr::Continue(n - 1)),
+                    Err(e) => Err(e),
+                }
+            }
+            ForBody::Yield(body, into) => {
+                // If the `into` has a cata, it will deal with folding; don't have an into_res.
+                // Otherwise, use a vanilla list cata, and have an into_res to postprocess.
+                let (mut cata, into_res) = match into {
+                    Some(into_body) => {
+                        let f = evaluate(env, into_body)?;
+                        match &f {
+                            Obj::Func(Func::Builtin(b), _) => match b.catamorphism() {
+                                Some(cat) => (cat, None),
+                                None => (
+                                    Box::new(CataList(Vec::new())) as Box<dyn Catamorphism>,
+                                    Some(f),
+                                ),
+                            },
+                            _ => (
+                                Box::new(CataList(Vec::new())) as Box<dyn Catamorphism>,
+                                Some(f),
+                            ),
+                        }
+                    }
+                    None => (
+                        Box::new(CataList(Vec::new())) as Box<dyn Catamorphism>,
+                        None,
+                    ),
+                };
+                let inner = evaluate_for(env, iteratees.as_slice(), &mut |e| {
+                    cata.give(evaluate(e, body)?)
+                });
+                let res = match inner {
+                    Ok(()) | Err(NErr::Break(0, None)) => cata.finish(),
+                    Err(NErr::Break(0, Some(e))) => Ok(e),
+                    Err(NErr::Break(n, e)) => Err(NErr::Break(n - 1, e)),
+                    Err(NErr::Continue(n)) if n != 0 => Err(NErr::Continue(n - 1)),
+                    Err(e) => Err(e),
+                };
+                match into_res {
+                    Some(f) => call_or_part_apply(env, f, vec![res?]),
+                    None => res,
+                }
+            }
+            ForBody::YieldItem(key_body, value_body, into) => {
+                // Assume into will always have a catamorphism or not have one. Seems
+                // sensible.
+                let (builtin_for_cata, into_res) = match into {
+                    Some(into_body) => {
+                        let f = evaluate(env, into_body)?;
+                        match &f {
+                            Obj::Func(Func::Builtin(b), _) => match b.catamorphism() {
+                                Some(_) => (Some(Rc::clone(b)), None),
+                                None => (None, Some(f)),
+                            },
+                            _ => (None, Some(f)),
+                        }
+                    }
+                    None => (None, None),
+                };
+                // The semantics of this are stupidly confusing
+                let mut acc: HashMap<ObjKey, Result<Box<dyn Catamorphism>, Obj>> = HashMap::new();
+                match evaluate_for(env, iteratees.as_slice(), &mut |inner| {
+                    match acc.entry(to_key(evaluate(inner, key_body)?)?) {
+                        std::collections::hash_map::Entry::Occupied(mut e) => match e.get_mut() {
+                            Ok(ee) => match ee.give(evaluate(inner, value_body)?) {
+                                Err(NErr::Break(0, Some(b))) => {
+                                    *e.get_mut() = Err(b);
+                                    Ok(())
+                                }
+                                x => x,
+                            },
+                            Err(_) => Ok(()),
+                        }?,
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            let mut c = match &builtin_for_cata {
+                                None => {
+                                    if into_res.is_some() {
+                                        Box::new(CataList(Vec::new())) as Box<dyn Catamorphism>
+                                    } else {
+                                        Box::new(CataLast(None)) as Box<dyn Catamorphism>
+                                    }
+                                }
+                                Some(x) => x.catamorphism().unwrap_or(Box::new(CataLast(None))),
+                            };
+                            match c.give(evaluate(inner, value_body)?) {
+                                Ok(()) => {
+                                    e.insert(Ok(c));
+                                    Ok(())
+                                }
+                                Err(NErr::Break(0, Some(b))) => {
+                                    e.insert(Err(b));
+                                    Ok(())
+                                }
+                                Err(err) => Err(err),
+                            }?;
+                        }
+                    }
+                    Ok(())
+                }) {
+                    Ok(()) | Err(NErr::Break(0, None)) => Ok(Obj::dict(
+                        acc.drain()
+                            .map(|(k, v)| {
+                                Ok((
+                                    k,
+                                    match (&into_res, v) {
+                                        (_, Err(obj)) => obj,
+                                        (None, Ok(mut v)) => v.finish()?,
+                                        (Some(f), Ok(mut v)) => {
+                                            call_or_part_apply(env, f.clone(), vec![v.finish()?])?
+                                        }
+                                    },
+                                ))
+                            })
+                            .collect::<NRes<HashMap<ObjKey, Obj>>>()?,
+                        None,
+                    )),
+                    Err(NErr::Break(0, Some(e))) => Ok(e),
+                    Err(NErr::Break(n, e)) => Err(NErr::Break(n - 1, e)),
+                    Err(NErr::Continue(n)) if n != 0 => Err(NErr::Continue(n - 1)),
+                    Err(e) => Err(e),
+                }
+            }
+        },
+        || "for loop".to_string(),
+        expr.start,
+        expr.end,
+    )
+}
+
 pub fn evaluate(env: &Rc<RefCell<Env>>, expr: &LocExpr) -> NRes<Obj> {
     match &expr.expr {
         Expr::Null => Ok(Obj::Null),
@@ -611,79 +1013,7 @@ pub fn evaluate(env: &Rc<RefCell<Env>>, expr: &LocExpr) -> NRes<Obj> {
             expr.start,
             expr.end,
         )),
-        Expr::Index(x, i) => {
-            let x_or_underscore = match &**x {
-                LocExpr {
-                    expr: Expr::Underscore,
-                    ..
-                } => None,
-                x => Some(evaluate(env, x)?),
-            };
-
-            // mildly contrived intermediate state to merge Index and Symbol routes
-            let partial_index_or_slice: Result<
-                Option<Obj>,
-                (Option<Option<Obj>>, Option<Option<Obj>>),
-            > = match i {
-                IndexOrSlice::Index(i) => Ok(match &**i {
-                    LocExpr {
-                        expr: Expr::Underscore,
-                        ..
-                    } => None,
-                    _ => Some(evaluate(env, i)?),
-                }),
-                IndexOrSlice::Symbol(s) => Ok(Some(Obj::Func(
-                    Func::SymbolAccess(Rc::clone(s)),
-                    Precedence::zero(),
-                ))),
-                IndexOrSlice::Slice(i, j) => Err((
-                    match i.as_deref() {
-                        None => Some(None), // actually nothing
-                        Some(LocExpr {
-                            expr: Expr::Underscore,
-                            ..
-                        }) => None, // section slot
-                        Some(e) => Some(Some(evaluate(env, e)?)),
-                    },
-                    match j.as_deref() {
-                        None => Some(None), // actually nothing
-                        Some(LocExpr {
-                            expr: Expr::Underscore,
-                            ..
-                        }) => None, // section slot
-                        Some(e) => Some(Some(evaluate(env, e)?)),
-                    },
-                )),
-            };
-            match partial_index_or_slice {
-                Ok(i_or_underscore) => {
-                    match (x_or_underscore, i_or_underscore) {
-                        // note: this bypasses index_or_slice, if that changes we may need to
-                        // change this
-                        (Some(x), Some(i)) => {
-                            add_trace(index(x, i), || format!("index"), expr.start, expr.end)
-                        }
-                        (x, i) => Ok(Obj::Func(
-                            Func::IndexSection(x.map(Box::new), i.map(Box::new)),
-                            Precedence::zero(),
-                        )),
-                    }
-                }
-                Err((ii, jj)) => {
-                    match (x_or_underscore, ii, jj) {
-                        // note: this bypasses index_or_slice, if that changes we may need to
-                        // change this
-                        (Some(x), Some(i), Some(j)) => {
-                            add_trace(slice(x, i, j), || format!("slice"), expr.start, expr.end)
-                        }
-                        (x, ii, jj) => Ok(Obj::Func(
-                            Func::SliceSection(x.map(Box::new), ii.map(Box::new), jj.map(Box::new)),
-                            Precedence::zero(),
-                        )),
-                    }
-                }
-            }
-        }
+        Expr::Index(x, i) => evaluate_index(env, expr, x, i),
         Expr::Update(x, updates) => match &**x {
             LocExpr {
                 expr: Expr::Underscore,
@@ -916,128 +1246,7 @@ pub fn evaluate(env: &Rc<RefCell<Env>>, expr: &LocExpr) -> NRes<Obj> {
             assign(&env, &bl, None, ao)?;
             Ok(Obj::Null)
         }
-        Expr::OpAssign(every, pat, op, rhs) => {
-            if *every {
-                let p = eval_lvalue(env, pat)?;
-                match evaluate(env, op)? {
-                    Obj::Func(ff, _) => {
-                        let res = match &**rhs {
-                            LocExpr {
-                                expr: Expr::CommaSeq(xs),
-                                ..
-                            } => Ok(Obj::list(eval_seq(env, xs)?)),
-                            _ => evaluate(env, rhs),
-                        }?;
-                        add_trace(
-                            modify_every(env, &p, &mut |x| ff.run2(env, x, res.clone())),
-                            || format!("op({})-assign", ff),
-                            expr.start,
-                            expr.end,
-                        )?;
-                        Ok(Obj::Null)
-                    }
-                    opv => Err(NErr::type_error(format!(
-                        "Operator assignment: operator is not function {:?}",
-                        opv
-                    ))),
-                }
-            } else {
-                let p = eval_lvalue(env, pat)?;
-                // duplicate some code because i guess the party trick is cool but lvalue ands are
-                // stupidly rare and paying the iteration tax elsewhere is awful
-                //
-                // the party trick is this:
-                // a := 1; b := 2; (a and b) += 3;
-                // and then a = 4 and b = 5
-                if let EvaluatedLvalue::And(_, _) = p {
-                    let lhs_items = destructure_top_level_ands(p)
-                        .into_iter()
-                        .map(|p| Ok((eval_lvalue_as_obj(env, &p)?, p)))
-                        .collect::<NRes<Vec<(Obj, EvaluatedLvalue)>>>()?;
-
-                    match evaluate(env, op)? {
-                        Obj::Func(ff, _) => {
-                            let mut rhs_value = match &**rhs {
-                                LocExpr {
-                                    expr: Expr::CommaSeq(xs),
-                                    ..
-                                } => Ok(Obj::list(eval_seq(env, xs)?)),
-                                _ => evaluate(env, rhs),
-                            }?;
-                            let ps_len = lhs_items.len();
-                            for (i, (lhs_value, lvalue)) in lhs_items.into_iter().enumerate() {
-                                // Drop the Rc from the lvalue so that functions can try to consume it. We
-                                // used to only do this when the function was pure, but that required a
-                                // stupid amount of code to bookkeep and prevents users from writing
-                                // consuming modifiers. Instead it's now enshrined into the semantics.
-                                add_trace(
-                                    drop_lhs(&env, &lvalue),
-                                    || format!("null-assign"),
-                                    expr.start,
-                                    expr.end,
-                                )?;
-                                let rhs_value_clone = if i + 1 == ps_len {
-                                    std::mem::take(&mut rhs_value)
-                                } else {
-                                    rhs_value.clone()
-                                };
-                                let combined = ff.run2(env, lhs_value, rhs_value_clone)?;
-                                add_trace(
-                                    assign(&env, &lvalue, None, combined),
-                                    || format!("op({})-assign", ff),
-                                    expr.start,
-                                    expr.end,
-                                )?;
-                            }
-                            Ok(Obj::Null)
-                        }
-                        opv => Err(NErr::type_error(format!(
-                            "Operator assignment: operator is not function {:?}",
-                            opv
-                        ))),
-                    }
-                } else {
-                    // hot path with no party trick
-                    // note: it would be good for performance to fold the drop_lhs into
-                    // eval_lvalue_as_obj but we surely can't break an op-assign as simple as
-                    // x += x
-                    let lhs_value = eval_lvalue_as_obj(env, &p)?;
-                    match evaluate(env, op)? {
-                        Obj::Func(ff, _) => {
-                            let rhs_value = match &**rhs {
-                                LocExpr {
-                                    expr: Expr::CommaSeq(xs),
-                                    ..
-                                } => Ok(Obj::list(eval_seq(env, xs)?)),
-                                _ => evaluate(env, rhs),
-                            }?;
-                            // Drop the Rc from the lvalue so that functions can try to consume it. We
-                            // used to only do this when the function was pure, but that required a
-                            // stupid amount of code to bookkeep and prevents users from writing
-                            // consuming modifiers. Instead it's now enshrined into the semantics.
-                            add_trace(
-                                drop_lhs(&env, &p),
-                                || format!("null-assign"),
-                                expr.start,
-                                expr.end,
-                            )?;
-                            let combined = ff.run2(env, lhs_value, rhs_value)?;
-                            add_trace(
-                                assign(&env, &p, None, combined),
-                                || format!("op({})-assign", ff),
-                                expr.start,
-                                expr.end,
-                            )?;
-                            Ok(Obj::Null)
-                        }
-                        opv => Err(NErr::type_error(format!(
-                            "Operator assignment: operator is not function {:?}",
-                            opv
-                        ))),
-                    }
-                }
-            }
-        }
+        Expr::OpAssign(every, pat, op, rhs) => evaluate_op_assign(env, expr, every, pat, op, rhs),
         Expr::Call(f, args, _syntax) => {
             let fr = match &**f {
                 LocExpr {
@@ -1093,43 +1302,7 @@ pub fn evaluate(env: &Rc<RefCell<Env>>, expr: &LocExpr) -> NRes<Obj> {
             Ok(v) => Ok(Obj::list(v)),
             Err(e) => Ok(Obj::Func(Func::ListSection(e), Precedence::zero())),
         },
-        Expr::Dict(def, xs) => {
-            let dv = match def {
-                Some(de) => Some(evaluate(env, de)?),
-                None => None,
-            };
-            let mut acc = HashMap::new();
-            for (ke, ve) in xs {
-                match (&((**ke).expr), ve) {
-                    (Expr::Splat(inner), None) => {
-                        let mut res = evaluate(env, inner)?;
-                        for kv in mut_obj_into_iter_pairs(&mut res, "dictionary splat")? {
-                            let (k, v) = kv?;
-                            acc.insert(k, v);
-                        }
-                    }
-                    (Expr::Splat(_), Some(_)) => Err(NErr::type_error_loc(
-                        format!(
-                            "Dictionary: Can only splat other dictionary without value; instead got {:?} {:?}",
-                            ke, ve
-                        ),
-                        format!("dict lit"),
-                        ke.start,
-                        ke.end,
-                    ))?,
-                    _ => {
-                        let k = evaluate(env, ke)?;
-                        let kk = to_key(k)?;
-                        let v = match ve {
-                            Some(vve) => evaluate(env, vve)?,
-                            None => Obj::Null,
-                        };
-                        acc.insert(kk, v);
-                    }
-                }
-            }
-            Ok(Obj::dict(acc, dv))
-        }
+        Expr::Dict(def, xs) => evaluate_dict(env, def, xs),
         Expr::Sequence(xs, ending_semicolon) => {
             for (i, x) in xs[..xs.len() - 1].iter().enumerate() {
                 add_trace(
@@ -1177,155 +1350,7 @@ pub fn evaluate(env: &Rc<RefCell<Env>>, expr: &LocExpr) -> NRes<Obj> {
                 }
             }
         }
-        Expr::For(iteratees, body) => {
-            add_trace(
-                match &**body {
-                    // something HRTB something forces us to write the closures inline
-                    ForBody::Execute(body) => {
-                        match evaluate_for(env, iteratees.as_slice(), &mut |e| {
-                            evaluate(e, body)?;
-                            Ok(())
-                        }) {
-                            Ok(()) => Ok(Obj::Null),
-                            Err(NErr::Break(0, e)) => Ok(e.unwrap_or(Obj::Null)),
-                            Err(NErr::Break(n, e)) => Err(NErr::Break(n - 1, e)),
-                            Err(NErr::Continue(n)) if n != 0 => Err(NErr::Continue(n - 1)),
-                            Err(e) => Err(e),
-                        }
-                    }
-                    ForBody::Yield(body, into) => {
-                        // If the `into` has a cata, it will deal with folding; don't have an into_res.
-                        // Otherwise, use a vanilla list cata, and have an into_res to postprocess.
-                        let (mut cata, into_res) = match into {
-                            Some(into_body) => {
-                                let f = evaluate(env, into_body)?;
-                                match &f {
-                                    Obj::Func(Func::Builtin(b), _) => match b.catamorphism() {
-                                        Some(cat) => (cat, None),
-                                        None => (
-                                            Box::new(CataList(Vec::new())) as Box<dyn Catamorphism>,
-                                            Some(f),
-                                        ),
-                                    },
-                                    _ => (
-                                        Box::new(CataList(Vec::new())) as Box<dyn Catamorphism>,
-                                        Some(f),
-                                    ),
-                                }
-                            }
-                            None => (
-                                Box::new(CataList(Vec::new())) as Box<dyn Catamorphism>,
-                                None,
-                            ),
-                        };
-                        let inner = evaluate_for(env, iteratees.as_slice(), &mut |e| {
-                            cata.give(evaluate(e, body)?)
-                        });
-                        let res = match inner {
-                            Ok(()) | Err(NErr::Break(0, None)) => cata.finish(),
-                            Err(NErr::Break(0, Some(e))) => Ok(e),
-                            Err(NErr::Break(n, e)) => Err(NErr::Break(n - 1, e)),
-                            Err(NErr::Continue(n)) if n != 0 => Err(NErr::Continue(n - 1)),
-                            Err(e) => Err(e),
-                        };
-                        match into_res {
-                            Some(f) => call_or_part_apply(env, f, vec![res?]),
-                            None => res,
-                        }
-                    }
-                    ForBody::YieldItem(key_body, value_body, into) => {
-                        // Assume into will always have a catamorphism or not have one. Seems
-                        // sensible.
-                        let (builtin_for_cata, into_res) = match into {
-                            Some(into_body) => {
-                                let f = evaluate(env, into_body)?;
-                                match &f {
-                                    Obj::Func(Func::Builtin(b), _) => match b.catamorphism() {
-                                        Some(_) => (Some(Rc::clone(b)), None),
-                                        None => (None, Some(f)),
-                                    },
-                                    _ => (None, Some(f)),
-                                }
-                            }
-                            None => (None, None),
-                        };
-                        // The semantics of this are stupidly confusing
-                        let mut acc: HashMap<ObjKey, Result<Box<dyn Catamorphism>, Obj>> =
-                            HashMap::new();
-                        match evaluate_for(env, iteratees.as_slice(), &mut |inner| {
-                            match acc.entry(to_key(evaluate(inner, key_body)?)?) {
-                                std::collections::hash_map::Entry::Occupied(mut e) => {
-                                    match e.get_mut() {
-                                        Ok(ee) => match ee.give(evaluate(inner, value_body)?) {
-                                            Err(NErr::Break(0, Some(b))) => {
-                                                *e.get_mut() = Err(b);
-                                                Ok(())
-                                            }
-                                            x => x,
-                                        },
-                                        Err(_) => Ok(()),
-                                    }?
-                                }
-                                std::collections::hash_map::Entry::Vacant(e) => {
-                                    let mut c = match &builtin_for_cata {
-                                        None => {
-                                            if into_res.is_some() {
-                                                Box::new(CataList(Vec::new()))
-                                                    as Box<dyn Catamorphism>
-                                            } else {
-                                                Box::new(CataLast(None)) as Box<dyn Catamorphism>
-                                            }
-                                        }
-                                        Some(x) => {
-                                            x.catamorphism().unwrap_or(Box::new(CataLast(None)))
-                                        }
-                                    };
-                                    match c.give(evaluate(inner, value_body)?) {
-                                        Ok(()) => {
-                                            e.insert(Ok(c));
-                                            Ok(())
-                                        }
-                                        Err(NErr::Break(0, Some(b))) => {
-                                            e.insert(Err(b));
-                                            Ok(())
-                                        }
-                                        Err(err) => Err(err),
-                                    }?;
-                                }
-                            }
-                            Ok(())
-                        }) {
-                            Ok(()) | Err(NErr::Break(0, None)) => Ok(Obj::dict(
-                                acc.drain()
-                                    .map(|(k, v)| {
-                                        Ok((
-                                            k,
-                                            match (&into_res, v) {
-                                                (_, Err(obj)) => obj,
-                                                (None, Ok(mut v)) => v.finish()?,
-                                                (Some(f), Ok(mut v)) => call_or_part_apply(
-                                                    env,
-                                                    f.clone(),
-                                                    vec![v.finish()?],
-                                                )?,
-                                            },
-                                        ))
-                                    })
-                                    .collect::<NRes<HashMap<ObjKey, Obj>>>()?,
-                                None,
-                            )),
-                            Err(NErr::Break(0, Some(e))) => Ok(e),
-                            Err(NErr::Break(n, e)) => Err(NErr::Break(n - 1, e)),
-                            Err(NErr::Continue(n)) if n != 0 => Err(NErr::Continue(n - 1)),
-                            Err(e) => Err(e),
-                        }
-                    }
-                },
-                || "for loop".to_string(),
-                expr.start,
-                expr.end,
-            )
-        }
+        Expr::For(iteratees, body) => evaluate_for_loop(env, expr, iteratees, body),
         Expr::While(cond, body, layout) => {
             // FIXME :(
             loop {
