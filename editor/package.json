@@ -1,0 +1,18 @@
+{
+  "name": "noulith-editor",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "builtins": "node gen-builtins.mjs",
+    "build": "node gen-builtins.mjs && esbuild src/main.js --bundle --format=esm --minify --target=es2020 --outfile=editor.js"
+  },
+  "devDependencies": {
+    "@codemirror/autocomplete": "^6.20.4",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.3",
+    "@replit/codemirror-vim": "^6.4.0",
+    "codemirror": "^6.0.2",
+    "esbuild": "^0.28.2"
+  }
+}

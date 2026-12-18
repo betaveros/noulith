@@ -1,4 +1,4 @@
-const CACHE_NAME = 'noulith-v1-3-1';
+const CACHE_NAME = 'noulith-v1-3-1-editor';
 const urlsToCache = [
   './',
   './index.html',
@@ -8,6 +8,7 @@ const urlsToCache = [
   './pkg/noulith.js',
   './pkg/noulith_bg.wasm',
   './ansi_up/ansi_up.js',
+  './editor/editor.js',
   './ukacd.gz',
   './yawl.gz',
   './ranked-wiki-wikt-90.gz'

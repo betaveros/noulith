@@ -109,7 +109,7 @@ td {
 </head>
 <body>
 	<h1>noulith
-		<span>v1.3.1 · <a href="https://github.com/betaveros/noulith">source</a> · <a href="readme.html">readme</a> · <a href="builtins.html">builtins</a></span>
+		<span>v1.3.1a · <a href="https://github.com/betaveros/noulith">source</a> · <a href="readme.html">readme</a> · <a href="builtins.html">builtins</a></span>
 	</h1>
 
 <div class="input-section">
@@ -134,6 +134,7 @@ td {
 	<label><input type="checkbox" id="fancy" checked /> Fancy output</label>
 	<label><input type="checkbox" id="stateful" /> Stateful</label>
 	<label><input type="checkbox" id="auto" /> Auto-rerun</label>
+	<label><input type="checkbox" id="vim" /> Vim</label>
 	<label style="display: none"><input type="checkbox" id="sanitize" checked /> Sanitize HTML</label>
 	<div class="out-controls">
 		<button id="copy-output" type="button">Copy output</button>
@@ -151,6 +152,7 @@ td {
 <canvas id="canvas" style="display: none"></canvas>
 <script type="module">
 import { AnsiUp } from './ansi_up/ansi_up.js';
+import { mount } from './editor/editor.js';
 // https://rustwasm.github.io/docs/wasm-bindgen/examples/without-a-bundler.html (???)
 // wasm-pack build --target web
 // import init, { encapsulated_eval } from './pkg/paradoc.js';
@@ -166,6 +168,25 @@ let persistedGetters = {};
 let lastClicked;
 let runPtr;
 let queuedRun = undefined;
+// CodeMirror editor from ./editor/editor.js, mounted over #code
+let editor;
+function mountEditor() {
+	const vimBox = document.getElementById('vim');
+	const auto = document.getElementById('auto');
+	editor = mount(document.getElementById('code'), {
+		onChange() { if (auto.checked) tryRunSoon(); },
+		onRun() { if (runPtr) runPtr(); },
+	});
+	let wantVim = false;
+	try { wantVim = localStorage.getItem('noulith-vim') === '1'; } catch (e) {}
+	vimBox.checked = wantVim;
+	editor.setVim(wantVim);
+	vimBox.addEventListener('change', function() {
+		editor.setVim(vimBox.checked);
+		try { localStorage.setItem('noulith-vim', vimBox.checked ? '1' : '0'); } catch (e) {}
+		editor.focus();
+	});
+}
 
 async function prepare() {
 	// await wasm_bindgen('./pkg/paradoc_bg.wasm');
@@ -186,6 +207,7 @@ async function prepare() {
 		runner.disabled = true;
 		stopper.disabled = false;
 		pendingClear = true;
+		editor.markError(null);
 
 		const output = document.getElementById('output');
 		const error = document.getElementById('error');
@@ -207,7 +229,7 @@ async function prepare() {
 					]
 				)
 			);
-			myWorker.postMessage([code.value, input, fancy.checked, stateful.checked, persistedValues]);
+			myWorker.postMessage([editor.getValue(), input, fancy.checked, stateful.checked, persistedValues]);
 		}
 
 		if (sel === 'file') {
@@ -597,6 +619,7 @@ function init() {
 			} else {
 				midError.style.display = 'block';
 				error.innerHTML = ansi_up.ansi_to_html(e.data.error);
+				editor.markError(e.data.error);
 			}
 		} else {
 			clearIfNeeded();
@@ -710,7 +733,7 @@ document.addEventListener('DOMContentLoaded', function() {
 		img.src = url;
 	});
 	document.getElementById('gen-url').addEventListener('click', function() {
-		urlElem.value = location.protocol + '//' + location.host + location.pathname + '#' + b64encode(code.value);
+		urlElem.value = location.protocol + '//' + location.host + location.pathname + '#' + b64encode(editor.getValue());
 		if (inputSelect.value) {
 			urlElem.value += "#" + inputSelect.value;
 		}
@@ -727,6 +750,7 @@ document.addEventListener('DOMContentLoaded', function() {
 	changeSelect();
 	inputSelect.addEventListener('change', changeSelect);
 
+	mountEditor();
 	init();
 });
 
