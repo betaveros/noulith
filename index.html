@@ -19,11 +19,84 @@ body {
 h1 {
 	font-size: 150%;
 	display: flex;
+	/* the links' bottom line sits on the title's baseline */
+	align-items: baseline;
+	align-items: last baseline;
+	gap: 0.6em;
+	margin-bottom: 0.15em;
+	position: relative;
+	isolation: isolate;
 }
-h1 span {
+h1::before {
+	content: '';
+	position: absolute;
+	z-index: -1;
+	left: -1.15em;
+	top: -1em;
+	width: 2.8em;
+	height: 2.8em;
+	background: url(./icon-192.png) center / contain no-repeat;
+	opacity: 0.12;
+	pointer-events: none;
+}
+h1 .title {
+	flex: none;
+	white-space: nowrap;
+}
+#editor-toggle {
+	margin-left: 1em;
+	font-size: 13px;
 	font-weight: normal;
+}
+/* version and links: pushed right, wrapping among themselves when narrow */
+h1 .links {
 	margin-left: auto;
+	min-width: 0;
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: flex-end;
+	gap: 0 0.3em;
+	font-weight: normal;
 	font-size: 70%;
+	line-height: 1.15;
+}
+h1 .links span {
+	white-space: nowrap;
+}
+#editor-panel {
+	display: none;
+	margin-bottom: 1em;
+}
+#editor-panel.open {
+	display: block;
+}
+#editor-panel .controls {
+	margin-bottom: 0.5em;
+}
+#gist-token {
+	flex: 1;
+	min-width: 10em;
+	max-width: 30em;
+	font-family: monospace;
+}
+#editor-panel p {
+	margin: 0;
+	font-size: 85%;
+}
+@media (max-width: 30em) {
+	h1 .links {
+		font-size: 55%;
+	}
+	#editor-toggle {
+		font-size: 11px;
+		padding: 0.1em 0.3em;
+	}
+	#editor-panel {
+		font-size: 80%;
+	}
+	#editor-panel .controls {
+		gap: 0.25em 0.5em;
+	}
 }
 textarea {
 	width: 100%;
@@ -108,9 +181,24 @@ td {
 </style>
 </head>
 <body>
-	<h1>noulith
-		<span>v1.3.1a · <a href="https://github.com/betaveros/noulith">source</a> · <a href="readme.html">readme</a> · <a href="builtins.html">builtins</a></span>
+	<h1>
+		<span class="title">noulith<button id="editor-toggle" type="button" aria-expanded="false" aria-controls="editor-panel">Editor ▸</button></span>
+		<span class="links"><span>v1.3.1b ·</span> <span><a href="https://github.com/betaveros/noulith">source</a> ·</span> <span><a href="readme.html">readme</a> ·</span> <span><a href="builtins.html">builtins</a></span></span>
 	</h1>
+
+<div id="editor-panel">
+	<div class="controls">
+		<label><input type="checkbox" id="vim" /> Vim</label>
+		<label><input type="checkbox" id="autocomplete" checked /> Autocomplete</label>
+		<label><input type="checkbox" id="close-brackets" checked /> Auto-close brackets</label>
+	</div>
+	<div class="controls">
+		<label for="gist-token">GitHub gists token</label>
+		<input type="password" id="gist-token" autocomplete="off" spellcheck="false" />
+		<label><input type="checkbox" id="gist-token-show" /> Show</label>
+	</div>
+	<p>A <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">GitHub token</a> with the “Gists” permission. Kept in localStorage, sent only to GitHub.</p>
+</div>
 
 <div class="input-section">
 	<textarea id="code"></textarea>
@@ -134,12 +222,12 @@ td {
 	<label><input type="checkbox" id="fancy" checked /> Fancy output</label>
 	<label><input type="checkbox" id="stateful" /> Stateful</label>
 	<label><input type="checkbox" id="auto" /> Auto-rerun</label>
-	<label><input type="checkbox" id="vim" /> Vim</label>
 	<label style="display: none"><input type="checkbox" id="sanitize" checked /> Sanitize HTML</label>
 	<div class="out-controls">
 		<button id="copy-output" type="button">Copy output</button>
 		<button id="open-svg" type="button">Open SVG as PNG (jank)</button>
 		<button id="gen-url" type="button">Generate URL</button>
+		<button id="save-gist" type="button">Save to gist</button>
 	</div>
 </div>
 
@@ -163,29 +251,128 @@ let myWorker;
 let lastWriteOutput, lastWriteOutputDiv;
 let pendingRun = false;
 let pendingClear = false;
-let persistedElements = {};
-let persistedGetters = {};
+// Maps, not objects: the keys come from the program. Keyed by String(key), as
+// object properties were.
+let persistedElements = new Map();
+let persistedGetters = new Map();
 let lastClicked;
 let runPtr;
 let queuedRun = undefined;
 // CodeMirror editor from ./editor/editor.js, mounted over #code
 let editor;
+function stored(key) {
+	try { return localStorage.getItem(key); } catch (e) { return null; }
+}
+function store(key, value) {
+	try {
+		if (value === null) localStorage.removeItem(key);
+		else localStorage.setItem(key, value);
+	} catch (e) {}
+}
+function setEditorPanelOpen(open) {
+	const toggle = document.getElementById('editor-toggle');
+	document.getElementById('editor-panel').classList.toggle('open', open);
+	toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+	toggle.textContent = open ? 'Editor ▾' : 'Editor ▸';
+}
 function mountEditor() {
-	const vimBox = document.getElementById('vim');
 	const auto = document.getElementById('auto');
 	editor = mount(document.getElementById('code'), {
 		onChange() { if (auto.checked) tryRunSoon(); },
 		onRun() { if (runPtr) runPtr(); },
 	});
-	let wantVim = false;
-	try { wantVim = localStorage.getItem('noulith-vim') === '1'; } catch (e) {}
-	vimBox.checked = wantVim;
-	editor.setVim(wantVim);
-	vimBox.addEventListener('change', function() {
-		editor.setVim(vimBox.checked);
-		try { localStorage.setItem('noulith-vim', vimBox.checked ? '1' : '0'); } catch (e) {}
-		editor.focus();
+	// checkbox id, localStorage key, default, setter
+	for (const [id, key, byDefault, apply] of [
+		['vim', 'noulith-vim', false, on => editor.setVim(on)],
+		['autocomplete', 'noulith-autocomplete', true, on => editor.setAutocomplete(on)],
+		['close-brackets', 'noulith-close-brackets', true, on => editor.setCloseBrackets(on)],
+	]) {
+		const box = document.getElementById(id);
+		const saved = stored(key);
+		box.checked = saved === null ? byDefault : saved === '1';
+		apply(box.checked);
+		box.addEventListener('change', function() {
+			apply(box.checked);
+			store(key, box.checked ? '1' : '0');
+		});
+	}
+	document.getElementById('editor-toggle').addEventListener('click', function() {
+		setEditorPanelOpen(!document.getElementById('editor-panel').classList.contains('open'));
 	});
+}
+function showError(text) {
+	document.getElementById('mid-error').style.display = 'block';
+	document.getElementById('error').textContent = text;
+}
+
+// Programs saved as secret gists: unlisted, but readable by anyone with the id.
+// Saving needs a fine-grained token with the Gists permission (read and write),
+// set in the Editor panel and kept in localStorage; loading #gist=<id> works
+// without one.
+const GIST_API = 'https://api.github.com/gists';
+const GIST_TOKEN_KEY = 'noulith-gist-token';
+function gistToken() {
+	return stored(GIST_TOKEN_KEY) || '';
+}
+const GIST_ACCEPT = { 'Accept': 'application/vnd.github+json' };
+async function gistError(resp) {
+	let detail = '';
+	try { detail = (await resp.json()).message || ''; } catch (e) {}
+	const error = new Error(`GitHub said ${resp.status}${detail ? ': ' + detail : ''}`);
+	error.status = resp.status;
+	return error;
+}
+async function saveGist() {
+	const resp = await fetch(GIST_API, {
+		method: 'POST',
+		headers: { ...GIST_ACCEPT, 'Authorization': 'Bearer ' + gistToken(), 'Content-Type': 'application/json' },
+		body: JSON.stringify({
+			description: 'noulith program',
+			public: false,
+			files: { 'program.noul': { content: editor.getValue() } },
+		}),
+	});
+	if (!resp.ok) throw await gistError(resp);
+	return (await resp.json()).id;
+}
+async function loadGist(id) {
+	if (!/^[0-9a-f]+$/i.test(id)) throw new Error('not a gist id');
+	// secret gists are readable without a token, so none is sent
+	const resp = await fetch(GIST_API + '/' + id, { headers: GIST_ACCEPT });
+	if (!resp.ok) throw await gistError(resp);
+	const files = Object.values((await resp.json()).files);
+	const file = files.find(f => f.filename.endsWith('.noul')) || files[0];
+	if (!file) throw new Error('gist has no files');
+	if (!file.truncated) return file.content;
+	const raw = await fetch(file.raw_url);
+	if (!raw.ok) throw new Error(`fetching the full file failed (${raw.status})`);
+	return raw.text();
+}
+
+// The URL is #<program> or #<program>#<input name>, where <program> is either
+// <key>=<payload> for a key below or, originally, the source in plain base64.
+// Base64 only has '=' as padding at its end, so a known key followed by '='
+// and a payload not starting with '=' is never an original-format link.
+// Payloads can't contain '#'. Links are permanent, so a format never changes
+// once it's out: a new one gets a new key (z1, z2, ...).
+// Each loader takes the payload and returns the source or a promise of it.
+const hashLoaders = {
+	gist: loadGist,
+};
+async function loadFromHash(program) {
+	if (!program) return;
+	const eq = program.indexOf('=');
+	const key = program.slice(0, Math.max(eq, 0));
+	const payload = program.slice(eq + 1);
+	const keyed = Object.hasOwn(hashLoaders, key) && payload && payload[0] !== '=';
+	editor.setPlaceholder('Loading…');
+	try {
+		editor.setValue(await (keyed ? hashLoaders[key](payload) : b64decode(program)));
+	} catch (e) {
+		showError('Could not load the program in the URL: ' + e.message);
+	} finally {
+		editor.setPlaceholder(null);
+	}
 }
 
 async function prepare() {
@@ -220,7 +407,7 @@ async function prepare() {
 
 		function post(input) {
 			let persistedValues = Object.fromEntries(
-				Object.entries(persistedGetters).map(([key, funcs]) =>
+				[...persistedGetters].map(([key, funcs]) =>
 					[
 						key,
 						funcs.length === 0 ? undefined :
@@ -415,7 +602,7 @@ function renderInto(obj, node, acc) {
 		} else if (tagName === "input:checkbox") {
 			elem = document.createElement("input");
 			elem.type = "checkbox";
-			elem.checked = Boolean(elem.children);
+			elem.checked = Boolean(children);
 			acc.valueGetters.push(() => elem.checked);
 			if (acc.shouldListen) {
 				elem.addEventListener("change", tryRunSoon);
@@ -628,9 +815,10 @@ function init() {
 
 			if (e.data?.hasOwnProperty("display")) {
 				const persist = e.data?.hasOwnProperty("persist");
+				const persistKey = String(e.data.persist);
 				let innerOutput;
-				if (persist && persistedElements[e.data.persist]) {
-					innerOutput = persistedElements[e.data.persist];
+				if (persist && persistedElements.has(persistKey)) {
+					innerOutput = persistedElements.get(persistKey);
 					innerOutput.innerHTML = "";
 				} else {
 					lastWriteOutput = undefined;
@@ -650,8 +838,8 @@ function init() {
 				renderInto(e.data.display, innerOutput, acc);
 
 				if (persist) {
-					persistedElements[e.data.persist] = innerOutput;
-					persistedGetters[e.data.persist] = acc.valueGetters;
+					persistedElements.set(persistKey, innerOutput);
+					persistedGetters.set(persistKey, acc.valueGetters);
 				}
 				if (acc.unsafe.length) {
 					midUnsafe.style.display = 'block';
@@ -673,7 +861,6 @@ function init() {
 
 document.addEventListener('DOMContentLoaded', function() {
 	var base64 = location.hash.substr(1);
-	const code = document.getElementById('code');
 	const urlElem = document.getElementById('url');
 	const inputSelect = document.getElementById('input-select');
 	const sanitize = document.getElementById('sanitize');
@@ -684,9 +871,7 @@ document.addEventListener('DOMContentLoaded', function() {
 		inputSelect.value = base64.slice(h + 1);
 		base64 = base64.slice(0, h);
 	}
-	if (base64.length) {
-		code.value = b64decode(base64);
-	}
+	// what's left is the program, loaded once the editor is mounted, below
 	document.getElementById('copy-output').addEventListener('click', function() {
 		window.getSelection().removeAllRanges();
 		const range = document.createRange();
@@ -751,6 +936,53 @@ document.addEventListener('DOMContentLoaded', function() {
 	inputSelect.addEventListener('change', changeSelect);
 
 	mountEditor();
+
+	const gistTokenInput = document.getElementById('gist-token');
+	const gistTokenShow = document.getElementById('gist-token-show');
+	const saveGistButton = document.getElementById('save-gist');
+	gistTokenInput.value = gistToken();
+	gistTokenInput.addEventListener('input', function() {
+		store(GIST_TOKEN_KEY, gistTokenInput.value.trim() || null);
+	});
+	gistTokenShow.addEventListener('change', function() {
+		gistTokenInput.type = gistTokenShow.checked ? 'text' : 'password';
+	});
+	function askForToken() {
+		setEditorPanelOpen(true);
+		gistTokenInput.focus();
+		gistTokenInput.scrollIntoView({ block: 'center' });
+	}
+	// the message from the last failed save, while it may still be showing
+	let saveError = null;
+	saveGistButton.addEventListener('click', async function() {
+		if (!gistToken()) {
+			askForToken();
+			return;
+		}
+		saveGistButton.disabled = true;
+		try {
+			const id = await saveGist();
+			urlElem.value = location.protocol + '//' + location.host + location.pathname + '#gist=' + id;
+			if (inputSelect.value) {
+				urlElem.value += "#" + inputSelect.value;
+			}
+			urlElem.style.display = 'block';
+			// a failed attempt's message shouldn't outlive a successful save
+			if (saveError !== null && document.getElementById('error').textContent === saveError) {
+				document.getElementById('mid-error').style.display = 'none';
+			}
+			saveError = null;
+		} catch (e) {
+			saveError = 'Could not save gist: ' + e.message;
+			showError(saveError);
+			// the token was rejected, or lacks gist access
+			if (e.status === 401 || e.status === 403 || e.status === 404) askForToken();
+		} finally {
+			saveGistButton.disabled = false;
+		}
+	});
+	loadFromHash(base64);
+
 	init();
 });
 

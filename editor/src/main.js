@@ -2,9 +2,9 @@
 // Built into ../editor.js by `npm run build` and imported by index.html.
 import { basicSetup } from 'codemirror';
 import { Compartment, StateEffect, StateField, Prec } from '@codemirror/state';
-import { EditorView, keymap, Decoration } from '@codemirror/view';
+import { EditorView, keymap, Decoration, placeholder } from '@codemirror/view';
 import {
-	completionKeymap,
+	autocompletion, completionKeymap,
 	completeFromList, completeAnyWord, startCompletion, completionStatus,
 	moveCompletionSelection, acceptCompletion,
 } from '@codemirror/autocomplete';
@@ -78,6 +78,11 @@ let exRegistered = false;
 
 export function mount(textarea, { onChange, onRun } = {}) {
 	const vimMode = new Compartment();
+	// basicSetup turns these two on; each compartment holds the override that
+	// turns one off again, and is empty while it's on
+	const noTypingCompletion = new Compartment();
+	const noCloseBrackets = new Compartment();
+	const placeholderText = new Compartment();
 	const run = () => { onRun?.(); return true; };
 
 	const view = new EditorView({
@@ -96,6 +101,9 @@ export function mount(textarea, { onChange, onRun } = {}) {
 				// menu first; these all pass through when no menu is open
 				...completionKeymap,
 			])),
+			noTypingCompletion.of([]),
+			noCloseBrackets.of([]),
+			placeholderText.of([]),
 			basicSetup,
 			noulith,
 			noulith.data.of({ autocomplete: completions }),
@@ -118,7 +126,27 @@ export function mount(textarea, { onChange, onRun } = {}) {
 
 	return {
 		getValue: () => view.state.doc.toString(),
+		setValue(text) {
+			view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
+		},
+		// text shown while the editor is empty; null removes it
+		setPlaceholder(text) {
+			view.dispatch({ effects: placeholderText.reconfigure(text ? placeholder(text) : []) });
+		},
 		focus: () => view.focus(),
+		// off: the menu no longer opens as you type; Ctrl+Space (and Ctrl+N/P in
+		// vim insert mode) still open it
+		setAutocomplete(on) {
+			view.dispatch({
+				effects: noTypingCompletion.reconfigure(on ? [] : autocompletion({ activateOnTyping: false })),
+			});
+		},
+		// off: an empty bracket list leaves basicSetup's closeBrackets nothing to do
+		setCloseBrackets(on) {
+			view.dispatch({
+				effects: noCloseBrackets.reconfigure(on ? [] : noulith.data.of({ closeBrackets: { brackets: [] } })),
+			});
+		},
 		setVim(on) {
 			view.dispatch({ effects: vimMode.reconfigure(on ? vim({ status: true }) : []) });
 		},
